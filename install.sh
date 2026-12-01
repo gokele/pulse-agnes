@@ -221,6 +221,10 @@ install -m 0755 "$TMP" "${INSTALL_DIR}/pulse-agent"
 # 误判成「更新失败」当场回滚，标记则会让它永远等不到本该更新的版本。
 rm -f "${INSTALL_DIR}/pulse-agent.bak" "${INSTALL_DIR}/pulse-agent.badver"
 
+# 先建一个 0600 的空文件再写：直接 cat > 会按默认 umask 建出 0644，
+# chmod 之前的那一小段时间里，节点密钥对本机其他用户是可读的
+( umask 077 && : > "${CONF_DIR}/agent.env" )
+chmod 0600 "${CONF_DIR}/agent.env"
 cat > "${CONF_DIR}/agent.env" <<ENV
 PULSE_SERVER=${SERVER}
 PULSE_TOKEN=${TOKEN}
