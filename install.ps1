@@ -109,10 +109,12 @@ function Install-PulseAgent {
   if (-not $Iface) { $Iface = $previous['PULSE_IFACE'] }
   if (-not $Insecure -and -not $NoInsecure -and $previous['PULSE_INSECURE'] -eq '1') { $Insecure = $true }
 
-  switch ($env:PROCESSOR_ARCHITECTURE) {
+  # 32 位 PowerShell 跑在 64 位系统上时 PROCESSOR_ARCHITECTURE 是 x86，真实架构在 PROCESSOR_ARCHITEW6432
+  $machineArch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+  switch ($machineArch) {
     'AMD64' { $arch = 'amd64' }
     'ARM64' { $arch = 'arm64' }
-    default { throw "不支持的架构: $env:PROCESSOR_ARCHITECTURE" }
+    default { throw "不支持的架构: $machineArch" }
   }
   $asset = "pulse-agent-windows-$arch.exe"
 
@@ -170,10 +172,13 @@ function Install-PulseAgent {
 
   # --- 安装 ---------------------------------------------------------------
   $service = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
+  $wasRunning = $false
   if ($service) {
+    $wasRunning = $service.Status -eq 'Running'
     Stop-Service -Name $serviceName -Force -ErrorAction SilentlyContinue
-    # 正在运行的 exe 停掉之后才能覆盖；服务停止有几百毫秒的滞后
-    Start-Sleep -Milliseconds 800
+    # 正在运行的 exe 停掉之后才能覆盖。等服务真正进入 Stopped（最多 30 秒），
+    # 只睡固定几百毫秒的话，慢机器上进程还没退，覆盖时就会撞上「文件被占用」
+    try { (Get-Service -Name $serviceName).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30)) } catch {}
   }
   # 先拷到安装目录再原地改名：$env:TEMP 与安装目录不在同一个卷时，
   # Move-Item 会退化成「复制 + 删除」，中途失败可能留下截断的 exe；
@@ -181,11 +186,21 @@ function Install-PulseAgent {
   $staging = "$exePath.new"
   try {
     Copy-Item -Force -Path $tmp -Destination $staging
-    Move-Item -Force -Path $staging -Destination $exePath
+    # 进程刚退时文件句柄偶尔还没释放，改名失败就稍等重试几次
+    $moved = $false
+    for ($i = 0; $i -lt 10 -and -not $moved; $i++) {
+      try { Move-Item -Force -Path $staging -Destination $exePath -ErrorAction Stop; $moved = $true }
+      catch { if ($i -eq 9) { throw }; Start-Sleep -Milliseconds 500 }
+    }
   }
   catch {
     Remove-Item -Force $staging -ErrorAction SilentlyContinue
+    # 替换失败时把原来的服务重新拉起来，不让节点就这样停着
+    if ($wasRunning) { Start-Service -Name $serviceName -ErrorAction SilentlyContinue }
     throw
+  }
+  finally {
+    Remove-Item -Force $tmp -ErrorAction SilentlyContinue
   }
 
   # 清掉旧版本留下的自动更新残迹（.old 备份、.bad 起不来的版本、.badver 标记）：
