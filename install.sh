@@ -255,13 +255,14 @@ chmod 0755 "$INSTALL_DIR"
 # 容器上报要能读 /var/run/docker.sock，而那个套接字属于 docker 组。
 # 加进这个组等于给了服务账号在本机以 root 起容器的能力 —— 所以默认不做，
 # 只有显式 --docker 才加，并且当面说清楚。
-DOCKER_SOCKET_UNIT=""
+# 套接字不用列进 ReadWritePaths：连接 Unix 套接字只看文件权限（docker 组），只读挂载挡不住。
+# 列进去反而有害 —— 套接字不在（Docker 卸了、开机时 dockerd 还没建好）时整个单元报
+# 226/NAMESPACE 起不来；在的话绑的是旧 inode，Docker 重启重建套接字后就连不上了。
 if [ "$DOCKER" = "1" ]; then
   if ! getent group docker >/dev/null 2>&1; then
     echo "这台机器上没有 docker 组，--docker 不会生效（是不是没装 Docker？）" >&2
   elif usermod -aG docker pulse-agent 2>/dev/null; then
     echo "已把 pulse-agent 加进 docker 组：它现在能读容器列表，也能在本机起容器"
-    DOCKER_SOCKET_UNIT="/var/run/docker.sock"
   else
     echo "把 pulse-agent 加进 docker 组失败，--docker 不会生效" >&2
   fi
@@ -309,7 +310,7 @@ LockPersonality=true
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 ReadOnlyPaths=/
 # 自动更新时 Agent 要替换 ${INSTALL_DIR}/pulse-agent，这个目录必须可写
-ReadWritePaths=${INSTALL_DIR}${DOCKER_SOCKET_UNIT:+ ${DOCKER_SOCKET_UNIT}}
+ReadWritePaths=${INSTALL_DIR}
 
 [Install]
 WantedBy=multi-user.target
