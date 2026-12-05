@@ -110,6 +110,23 @@ if [ "$ACTION" = "uninstall" ]; then
   exit 0
 fi
 
+# 重复执行是升级：没显式传的项沿用上次安装写下的值 —— 面板地址、节点 ID、密钥、名称，
+# 以及 --disk / --iface / --docker。不然升一次级就把分盘、网卡的配置抹掉了，
+# 不带参数重跑也会把节点 ID 换成主机名、上报不上。--insecure 同样沿用（面板用自签
+# 证书的节点，升级后不该突然连不上）；想关掉用 --no-insecure 显式覆盖。
+if [ -f "${CONF_DIR}/agent.env" ]; then
+  [ -n "$SERVER" ] || SERVER="$(sed -n 's/^PULSE_SERVER=//p' "${CONF_DIR}/agent.env" | head -n 1)"
+  [ -n "$TOKEN" ] || TOKEN="$(sed -n 's/^PULSE_TOKEN=//p' "${CONF_DIR}/agent.env" | head -n 1)"
+  [ -n "$NODE_ID" ] || NODE_ID="$(sed -n 's/^PULSE_NODE_ID=//p' "${CONF_DIR}/agent.env" | head -n 1)"
+  [ -n "$NODE_NAME" ] || NODE_NAME="$(sed -n 's/^PULSE_NODE_NAME=//p' "${CONF_DIR}/agent.env" | head -n 1)"
+  [ -n "$DISK" ] || DISK="$(sed -n 's/^PULSE_DISK=//p' "${CONF_DIR}/agent.env" | head -n 1)"
+  [ -n "$IFACE" ] || IFACE="$(sed -n 's/^PULSE_IFACE=//p' "${CONF_DIR}/agent.env" | head -n 1)"
+  [ -n "$DOCKER" ] || DOCKER="$(sed -n 's/^PULSE_DOCKER=//p' "${CONF_DIR}/agent.env" | head -n 1)"
+  if [ "$INSECURE" != "1" ] && [ "$NO_INSECURE" != "1" ]; then
+    [ "$(sed -n 's/^PULSE_INSECURE=//p' "${CONF_DIR}/agent.env" | head -n 1)" = "1" ] && INSECURE=1
+  fi
+fi
+
 [ -n "$NODE_ID" ] || NODE_ID="$(hostname -s 2>/dev/null || hostname || true)"
 if [ -z "$TOKEN" ] || [ -z "$NODE_ID" ]; then
   echo "缺少 --id 或 --token，请从后台的「安装命令」复制完整命令" >&2
@@ -122,17 +139,6 @@ fi
 SERVER="${SERVER%/}"
 [ -n "$NODE_NAME" ] || NODE_NAME="$NODE_ID"
 
-# 重复执行是升级：没显式传 --disk / --iface / --docker 时沿用上次安装写下的值，
-# 不然升一次级就把分盘、网卡的配置抹掉了。--insecure 同样沿用（面板用自签
-# 证书的节点，升级后不该突然连不上）；想关掉用 --no-insecure 显式覆盖。
-if [ -f "${CONF_DIR}/agent.env" ]; then
-  [ -n "$DISK" ] || DISK="$(sed -n 's/^PULSE_DISK=//p' "${CONF_DIR}/agent.env" | head -n 1)"
-  [ -n "$IFACE" ] || IFACE="$(sed -n 's/^PULSE_IFACE=//p' "${CONF_DIR}/agent.env" | head -n 1)"
-  [ -n "$DOCKER" ] || DOCKER="$(sed -n 's/^PULSE_DOCKER=//p' "${CONF_DIR}/agent.env" | head -n 1)"
-  if [ "$INSECURE" != "1" ] && [ "$NO_INSECURE" != "1" ]; then
-    [ "$(sed -n 's/^PULSE_INSECURE=//p' "${CONF_DIR}/agent.env" | head -n 1)" = "1" ] && INSECURE=1
-  fi
-fi
 
 # 这些值要写进 systemd 的 EnvironmentFile，混入换行会被当成新的环境变量
 for pair in "TOKEN:$TOKEN" "NODE_ID:$NODE_ID" "NODE_NAME:$NODE_NAME" "SERVER:$SERVER" "DISK:$DISK" "IFACE:$IFACE"; do
