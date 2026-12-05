@@ -94,17 +94,21 @@ function Install-PulseAgent {
     return
   }
 
+  # 重复执行是升级：没显式传的项沿用上次写下的值（面板地址、节点 ID、密钥、名称、分盘、网卡），
+  # 不然升一次级就把配置抹掉了，不带参数重跑也会把节点 ID 换成主机名。
+  # 面板用自签证书的节点，升级后不该突然连不上，所以 -Insecure 也沿用；
+  # 想关掉用 -NoInsecure 显式覆盖（与 Linux 侧的 --no-insecure 对称）
+  $previous = Get-PulseAgentEnv -ServiceKey $serviceKey
+  if (-not $Server) { $Server = $previous['PULSE_SERVER'] }
+  if (-not $Token) { $Token = $previous['PULSE_TOKEN'] }
+  if (-not $Id) { $Id = $previous['PULSE_NODE_ID'] }
+  if (-not $Name) { $Name = $previous['PULSE_NODE_NAME'] }
   if (-not $Id) { $Id = $env:COMPUTERNAME }
   if (-not $Token) { throw '缺少 -Token，请从后台的「安装命令」复制完整命令' }
   if (-not $Server) { throw '缺少 -Server，请填面板地址，如 -Server https://pulse.example.com' }
   $Server = $Server.TrimEnd('/')
   if (-not $Name) { $Name = $Id }
 
-  # 重复执行是升级：没显式传的项沿用上次写下的值，
-  # 不然升一次级就把分盘、网卡的配置抹掉了。
-  # 面板用自签证书的节点，升级后不该突然连不上，所以 -Insecure 也沿用；
-  # 想关掉用 -NoInsecure 显式覆盖（与 Linux 侧的 --no-insecure 对称）
-  $previous = Get-PulseAgentEnv -ServiceKey $serviceKey
   if (-not $Disk) { $Disk = $previous['PULSE_DISK'] }
   if (-not $Iface) { $Iface = $previous['PULSE_IFACE'] }
   if (-not $Insecure -and -not $NoInsecure -and $previous['PULSE_INSECURE'] -eq '1') { $Insecure = $true }
