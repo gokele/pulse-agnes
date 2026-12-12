@@ -141,7 +141,7 @@ SERVER="${SERVER%/}"
 
 
 # 这些值要写进 systemd 的 EnvironmentFile，混入换行会被当成新的环境变量
-for pair in "TOKEN:$TOKEN" "NODE_ID:$NODE_ID" "NODE_NAME:$NODE_NAME" "SERVER:$SERVER" "DISK:$DISK" "IFACE:$IFACE"; do
+for pair in "TOKEN:$TOKEN" "NODE_ID:$NODE_ID" "NODE_NAME:$NODE_NAME" "SERVER:$SERVER" "DISK:$DISK" "IFACE:$IFACE" "DOCKER:$DOCKER" "INSECURE:$INSECURE"; do
   name="${pair%%:*}"; value="${pair#*:}"
   case "$value" in
     *[$'\n\r']*) echo "${name} 里不能包含换行" >&2; exit 2 ;;
@@ -225,7 +225,7 @@ install -m 0755 "$TMP" "${INSTALL_DIR}/pulse-agent"
 # 清掉旧版本留下的自动更新残迹：.bak 是上一版二进制的备份、.badver 是「起不来
 # 的版本」标记。新装上的这份是运营者亲手验证过的，残留的备份会让它一启动就被
 # 误判成「更新失败」当场回滚，标记则会让它永远等不到本该更新的版本。
-rm -f "${INSTALL_DIR}/pulse-agent.bak" "${INSTALL_DIR}/pulse-agent.badver"
+rm -f "${INSTALL_DIR}/pulse-agent.bak" "${INSTALL_DIR}/pulse-agent.badver" "${INSTALL_DIR}/pulse-agent.update-status"
 
 # 先建一个 0600 的空文件再写：直接 cat > 会按默认 umask 建出 0644，
 # chmod 之前的那一小段时间里，节点密钥对本机其他用户是可读的

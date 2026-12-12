@@ -210,7 +210,7 @@ function Install-PulseAgent {
   # 清掉旧版本留下的自动更新残迹（.old 备份、.bad 起不来的版本、.badver 标记）：
   # 新装上的这份是运营者亲手验证过的，残留的备份会让它一启动就被误判成
   # 「更新失败」当场回滚，标记则会让它永远等不到本该更新的版本
-  foreach ($suffix in '.old', '.bad', '.badver') {
+  foreach ($suffix in '.old', '.bad', '.badver', '.update-status') {
     Remove-Item -Force -ErrorAction SilentlyContinue "$exePath$suffix"
   }
 
