@@ -57,8 +57,9 @@ usage() {
   --no-insecure     关掉上面的跳过（升级时用来撤掉之前开的）
   --uninstall       卸载
 
-仅在确认是 Linux 物理机且已有 systemd 235+ 和 smartmontools 7+ 时，
-安装独立的 root 定时任务，每 5 分钟读取一次物理盘 SMART。Agent 只读结果。
+仅在确认是 Linux 物理机且 systemd 版本不低于 235 时，自动补装缺少的
+smartmontools 7+、coreutils（timeout），由独立的 root 定时任务每 5 分钟
+读取一次物理盘 SMART。Agent 只读结果。虚拟机、容器和未知环境跳过。
 USAGE
 }
 
@@ -188,14 +189,25 @@ for pair in "TOKEN:$TOKEN" "NODE_ID:$NODE_ID" "NODE_NAME:$NODE_NAME" "SERVER:$SE
   esac
 done
 
-# 仅在 systemd 明确判定为物理机后才检查 smartctl。虚拟机、容器和
-# 识别失败时均不安装定时任务。
+# 只有 systemd 未检测到虚拟化，且未发现相反证据时，才允许安装软件或读盘。
 smart_available() (
   export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
-  status=0
+  local status=0 virt
   virt="$(systemd-detect-virt 2>/dev/null)" || status=$?
   if [ "$status" != 1 ] || [ "$virt" != none ] || [ "$(uname -s)" != Linux ]; then
-    echo "未确认是 Linux 物理机，跳过 SMART 采集" >&2
+    echo "未确认是 Linux 物理机，跳过 SMART 依赖安装和采集" >&2
+    return 1
+  fi
+  if ! command -v grep >/dev/null || [ ! -r /proc/cpuinfo ]; then
+    echo "无法核对 CPU 信息，跳过 SMART 依赖安装和采集" >&2
+    return 1
+  fi
+  # 部分 VPS 的虚拟化标识不完整。只把额外信号用作否决条件。
+  if [ -e /.dockerenv ] || [ -e /run/.containerenv ] || [ -e /run/systemd/container ] ||
+     grep -Eiq '(^|[[:space:]])hypervisor([[:space:]]|$)' /proc/cpuinfo 2>/dev/null ||
+     grep -Eiq 'kvm|qemu|vmware|virtualbox|virtual machine|hyper-v|xen|bochs|openstack|parallels|bhyve|openvz|hvm domu|amazon ec2|google compute engine|alibaba cloud|tencent cloud|digitalocean|vultr|linode' \
+       /sys/class/dmi/id/{product_name,sys_vendor,board_vendor} 2>/dev/null; then
+    echo "检测到虚拟机或容器特征，跳过 SMART 依赖安装和采集" >&2
     return 1
   fi
   if [ ! -d /run/systemd/system ] || ! [[ $(systemctl --version) =~ ^systemd[[:space:]]+([0-9]+) ]] ||
@@ -203,19 +215,50 @@ smart_available() (
     echo "SMART 采集需要 systemd 235+，本次跳过，Agent 仍会安装" >&2
     return 1
   fi
-  if ! command -v timeout >/dev/null || ! version="$(smartctl --version 2>/dev/null)" ||
-     ! [[ $version =~ ^smartctl[[:space:]]+([0-9]+)\. ]] || (( BASH_REMATCH[1] < 7 )); then
-    echo "缺少 smartmontools 7+（smartctl）或 coreutils（timeout），本次跳过 SMART，补齐后重跑安装脚本即可" >&2
+
+  smartctl_ready() {
+    local version
+    version="$(smartctl --version 2>/dev/null)" &&
+      [[ $version =~ ^smartctl[[:space:]]+([0-9]+)\. ]] && (( BASH_REMATCH[1] >= 7 ))
+  }
+
+  # 只请求缺少的包，使用系统已经配置的软件源，不执行全系统升级。
+  install_smart_packages() {
+    if command -v apt-get >/dev/null; then
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get -q -o Acquire::Retries=1 update &&
+        apt-get -y --no-install-recommends --no-remove install "$@"
+    elif command -v dnf >/dev/null; then
+      dnf -y --setopt=install_weak_deps=False install "$@"
+    elif command -v yum >/dev/null; then
+      yum -y install "$@"
+    elif command -v zypper >/dev/null; then
+      zypper --non-interactive install --no-recommends "$@"
+    elif command -v pacman >/dev/null; then
+      pacman -S --needed --noconfirm "$@"
+    else
+      echo "未找到支持的包管理器" >&2
+      return 1
+    fi
+  }
+
+  local -a missing=()
+  smartctl_ready || missing+=(smartmontools)
+  command -v timeout >/dev/null || missing+=(coreutils)
+  if (( ${#missing[@]} == 0 )); then return 0; fi
+
+  echo "已确认 Linux 物理机，正在安装或更新 SMART 依赖：${missing[*]}"
+  # 安装命令常通过 curl | bash 执行，不能让包管理器读走后续脚本。
+  if ! install_smart_packages "${missing[@]}" </dev/null; then
+    echo "安装 ${missing[*]} 失败，跳过 SMART，继续安装 Agent" >&2
+    return 1
+  fi
+  hash -r
+  if ! smartctl_ready || ! command -v timeout >/dev/null; then
+    echo "安装后仍缺少 smartmontools 7+ 或 timeout，跳过 SMART，继续安装 Agent" >&2
     return 1
   fi
 )
-
-SMART_ENABLED=0
-if smart_available; then
-  check_root_paths / /etc "$CONF_DIR" "$CONF_DIR/agent.env" "$SMART_HELPER" /run "/run/$SMART_SERVICE" \
-    /etc/systemd "$UNIT_DIR" "$UNIT_DIR/$SMART_SERVICE.timer" "$UNIT_DIR/$SMART_SERVICE.service"
-  SMART_ENABLED=1
-fi
 
 case "$(uname -m)" in
   x86_64|amd64) ARCH="amd64" ;;
@@ -288,6 +331,14 @@ fi
 if [ ! -s "$TMP" ]; then
   echo "下载到的文件是空的" >&2
   exit 1
+fi
+
+# Agent 下载和校验成功后再补装依赖。
+SMART_ENABLED=0
+if smart_available; then
+  check_root_paths / /etc "$CONF_DIR" "$CONF_DIR/agent.env" "$SMART_HELPER" /run "/run/$SMART_SERVICE" \
+    /etc/systemd "$UNIT_DIR" "$UNIT_DIR/$SMART_SERVICE.timer" "$UNIT_DIR/$SMART_SERVICE.service"
+  SMART_ENABLED=1
 fi
 
 install -m 0755 "$TMP" "${INSTALL_DIR}/pulse-agent"
