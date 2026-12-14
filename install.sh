@@ -32,6 +32,9 @@ ACTION="install"
 INSTALL_DIR="/opt/pulse-agent"
 CONF_DIR="/etc/pulse-agent"
 SERVICE="pulse-agent"
+SMART_SERVICE="pulse-agent-smart"
+SMART_HELPER="${CONF_DIR}/collect-smart"
+UNIT_DIR="/etc/systemd/system"
 
 usage() {
   cat <<USAGE
@@ -53,6 +56,9 @@ usage() {
   --insecure        跳过面板 TLS 证书校验（自签证书的面板用；不影响 GitHub 下载）
   --no-insecure     关掉上面的跳过（升级时用来撤掉之前开的）
   --uninstall       卸载
+
+仅在确认是 Linux 物理机且已有 systemd 235+ 和 smartmontools 7+ 时，
+安装独立的 root 定时任务，每 5 分钟读取一次物理盘 SMART。Agent 只读结果。
 USAGE
 }
 
@@ -94,10 +100,44 @@ if ! command -v systemctl >/dev/null 2>&1; then
   exit 1
 fi
 
+remove_smart() {
+  # 没装过采集器的机器无需操作 systemd 或 /run。
+  if [ ! -f "$UNIT_DIR/$SMART_SERVICE.timer" ] && [ ! -f "$UNIT_DIR/$SMART_SERVICE.service" ] && [ ! -e "$SMART_HELPER" ]; then
+    return 0
+  fi
+  if [ -f "$UNIT_DIR/$SMART_SERVICE.timer" ]; then
+    systemctl disable --now "$SMART_SERVICE.timer"
+  fi
+  if [ -f "$UNIT_DIR/$SMART_SERVICE.service" ]; then
+    systemctl stop "$SMART_SERVICE.service"
+  fi
+  rm -f "$UNIT_DIR/$SMART_SERVICE.timer" "$UNIT_DIR/$SMART_SERVICE.service"
+  [ -L "$CONF_DIR" ] || rm -f "$SMART_HELPER"
+  rm -rf "/run/$SMART_SERVICE"
+}
+
+# root 定时任务和配置不能由 Agent 改写。升级时也要检查已有目录及文件，
+# 防止沿软链接写入或运行服务账号可改写的脚本。
+check_root_paths() {
+  local path attrs
+  for path in "$@"; do
+    if [ ! -L "$path" ]; then
+      [ -e "$path" ] || continue
+      attrs="$(stat -c '%u:%a' "$path")"
+      if [ "${attrs%:*}" = 0 ] && (( (8#${attrs#*:} & 022) == 0 )); then
+        continue
+      fi
+    fi
+    echo "不安全的路径：$path，必须由 root 持有、不可由组或其他用户写入，且不能是软链接" >&2
+    exit 1
+  done
+}
+
 if [ "$ACTION" = "uninstall" ]; then
+  remove_smart
   systemctl stop "$SERVICE" 2>/dev/null || true
   systemctl disable "$SERVICE" 2>/dev/null || true
-  rm -f "/etc/systemd/system/${SERVICE}.service"
+  rm -f "$UNIT_DIR/${SERVICE}.service"
   rm -rf "$INSTALL_DIR" "$CONF_DIR"
   systemctl daemon-reload
   # --docker 装的时候把服务账号加进了 docker 组，那等于本机 root 的能力，
@@ -148,6 +188,35 @@ for pair in "TOKEN:$TOKEN" "NODE_ID:$NODE_ID" "NODE_NAME:$NODE_NAME" "SERVER:$SE
   esac
 done
 
+# 仅在 systemd 明确判定为物理机后才检查 smartctl。虚拟机、容器和
+# 识别失败时均不安装定时任务。
+smart_available() (
+  export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+  status=0
+  virt="$(systemd-detect-virt 2>/dev/null)" || status=$?
+  if [ "$status" != 1 ] || [ "$virt" != none ] || [ "$(uname -s)" != Linux ]; then
+    echo "未确认是 Linux 物理机，跳过 SMART 采集" >&2
+    return 1
+  fi
+  if [ ! -d /run/systemd/system ] || ! [[ $(systemctl --version) =~ ^systemd[[:space:]]+([0-9]+) ]] ||
+     (( BASH_REMATCH[1] < 235 )); then
+    echo "SMART 采集需要 systemd 235+，本次跳过，Agent 仍会安装" >&2
+    return 1
+  fi
+  if ! command -v timeout >/dev/null || ! version="$(smartctl --version 2>/dev/null)" ||
+     ! [[ $version =~ ^smartctl[[:space:]]+([0-9]+)\. ]] || (( BASH_REMATCH[1] < 7 )); then
+    echo "缺少 smartmontools 7+（smartctl）或 coreutils（timeout），本次跳过 SMART，补齐后重跑安装脚本即可" >&2
+    return 1
+  fi
+)
+
+SMART_ENABLED=0
+if smart_available; then
+  check_root_paths / /etc "$CONF_DIR" "$CONF_DIR/agent.env" "$SMART_HELPER" /run "/run/$SMART_SERVICE" \
+    /etc/systemd "$UNIT_DIR" "$UNIT_DIR/$SMART_SERVICE.timer" "$UNIT_DIR/$SMART_SERVICE.service"
+  SMART_ENABLED=1
+fi
+
 case "$(uname -m)" in
   x86_64|amd64) ARCH="amd64" ;;
   aarch64|arm64) ARCH="arm64" ;;
@@ -162,7 +231,8 @@ ASSET="pulse-agent-linux-${ARCH}"
 # SHA-256 比对的就是攻击者的哈希了。
 CURL_OPTS=(-fsSL --retry 3 --connect-timeout 15 --max-time 300)
 
-mkdir -p "$INSTALL_DIR" "$CONF_DIR"
+mkdir -p "$INSTALL_DIR"
+[ -d "$CONF_DIR" ] || mkdir -m 0755 "$CONF_DIR"
 TMP="$(mktemp)"
 SUMS="$(mktemp)"
 trap 'rm -f "$TMP" "$SUMS"' EXIT
@@ -279,7 +349,123 @@ else
   gpasswd -d pulse-agent docker >/dev/null 2>&1 || true
 fi
 
-cat > "/etc/systemd/system/${SERVICE}.service" <<UNIT
+# 部分系统的 useradd 默认把系统账号放在共享组里，快照必须用专属组。
+SMART_GROUP=""
+if [ "$SMART_ENABLED" = 1 ] && ! getent group pulse-agent >/dev/null && ! groupadd --system pulse-agent; then
+  echo "无法创建 pulse-agent 专属组，跳过 SMART 采集" >&2
+  SMART_ENABLED=0
+fi
+if [ "$SMART_ENABLED" = 1 ]; then
+  SMART_GROUP="SupplementaryGroups=pulse-agent"
+
+  # 安装脚本可单独通过 curl 运行。root 只执行这份固定脚本，绝不运行
+  # /opt/pulse-agent 下能被服务账号替换的文件，也不读取 agent.env。
+  helper_tmp="$(mktemp "$CONF_DIR/.collect-smart.XXXXXXXX")"
+  cat > "$helper_tmp" <<'COLLECT_SMART'
+#!/bin/bash -p
+set -eu
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+umask 027
+# 防止物理机镜像迁移到虚拟机后继续读盘，探测工具失效也跳过。
+status=0
+virt="$(systemd-detect-virt 2>/dev/null)" || status=$?
+if [ "$status" != 1 ] || [ "$virt" != none ]; then exit 0; fi
+
+out=/run/pulse-agent-smart
+tmp="$out/.sample"
+trap 'rm -f "$tmp"' EXIT
+
+sample() {
+  local name="$1" status=0 seq="" old
+  shift
+  # 设备名可能在热插拔后复用。支持 diskseq 的内核按设备实例保存，
+  # 序号只用于本机文件名，不读取或上报硬盘序列号。
+  if [ -e "/sys/block/$name/diskseq" ]; then
+    read -r seq < "/sys/block/$name/diskseq" || return 0
+    [[ $seq =~ ^[0-9]+$ ]] || return 0
+  fi
+  local dest="$out/$name${seq:+.$seq}.json"
+  timeout -k 1s 5s smartctl -j -q noserial -H -A "$@" "/dev/$name" > "$tmp" || status=$?
+  # smartctl 的退出码是位掩码。低两位表示参数或打开失败（含待机），
+  # 124 为 timeout 超时。其余位可能恰好在报告故障，不能按失败丢弃。
+  if (( (status & 3) == 0 && status != 124 )) &&
+     grep -Eq '"(smart_status|ata_smart_attributes|nvme_smart_health_information_log|temperature|power_on_time|power_cycle_count)"[[:space:]]*:' "$tmp" &&
+     [[ $(tail -c 2 "$tmp") == *'}' ]]; then
+    mv -f "$tmp" "$dest"
+    for old in "$out/$name".[0-9]*.json; do
+      if [ -f "$old" ] && [ "$old" != "$dest" ]; then rm -f "$old"; fi
+    done
+  fi
+}
+
+# 与 Agent 一致，跳过小于 1 GiB 的配置盘、已知虚拟盘和分区。
+count=0
+for disk in /sys/block/nvme* /sys/block/sd*; do
+  name=${disk##*/}
+  [[ $name =~ ^(sd[a-z]+|nvme[0-9]+n[0-9]+)$ ]] || continue
+  [[ -b /dev/$name && ! -L /dev/$name ]] || continue
+  read -r removable < "$disk/removable" || continue
+  [ "$removable" = 0 ] || continue
+  read -r sectors < "$disk/size" || continue
+  [[ $sectors =~ ^[0-9]+$ ]] || continue
+  (( sectors >= 2097152 )) || continue
+  if grep -Eiq 'qemu|vmware|virtual|vbox|msft|xen|amazon elastic block|persistentdisk|google|blockvolume' \
+       "$disk/device/vendor" "$disk/device/model" 2>/dev/null; then
+    continue
+  fi
+  (( ++count <= 16 )) || break
+  case "$name" in
+    sd*) sample "$name" -n standby ;;
+    nvme*) sample "$name" ;;
+  esac
+done
+COLLECT_SMART
+  chmod 0700 "$helper_tmp"
+  mv -f "$helper_tmp" "$SMART_HELPER"
+
+  cat > "$UNIT_DIR/$SMART_SERVICE.service" <<UNIT
+[Unit]
+Description=Read physical disk SMART for pulse-agent
+ConditionVirtualization=no
+
+[Service]
+Type=oneshot
+User=root
+Group=pulse-agent
+ExecStart=$SMART_HELPER
+TimeoutStartSec=110s
+RuntimeDirectory=$SMART_SERVICE
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+UMask=0027
+LimitFSIZE=128K
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+PrivateNetwork=true
+PrivateTmp=true
+UNIT
+  cat > "$UNIT_DIR/$SMART_SERVICE.timer" <<UNIT
+[Unit]
+Description=Refresh pulse-agent SMART snapshots every five minutes
+
+[Timer]
+OnActiveSec=1s
+OnUnitActiveSec=5min
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
+UNIT
+  chmod 0644 "$UNIT_DIR/$SMART_SERVICE.service" "$UNIT_DIR/$SMART_SERVICE.timer"
+else
+  remove_smart
+fi
+
+cat > "$UNIT_DIR/${SERVICE}.service" <<UNIT
 [Unit]
 Description=pulse-agent (极简探针)
 After=network-online.target
@@ -288,6 +474,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=pulse-agent
+${SMART_GROUP}
 EnvironmentFile=${CONF_DIR}/agent.env
 ExecStart=${INSTALL_DIR}/pulse-agent
 Restart=always
@@ -323,6 +510,13 @@ WantedBy=multi-user.target
 UNIT
 
 systemctl daemon-reload
+if [ "$SMART_ENABLED" = 1 ]; then
+  if systemctl enable "$SMART_SERVICE.timer" && systemctl restart "$SMART_SERVICE.timer"; then
+    echo "已启用 SMART 采集，每 5 分钟运行一次。查看日志：journalctl -u $SMART_SERVICE.service"
+  else
+    echo "未能启动 SMART 定时任务，Agent 仍会安装。查看日志：journalctl -u $SMART_SERVICE.timer" >&2
+  fi
+fi
 systemctl enable "$SERVICE" >/dev/null 2>&1 || true
 # 必须是 restart 而不是 enable --now：重复执行脚本就是「升级」，
 # 服务已经在跑的话 --now 什么都不做，新二进制躺在磁盘上、跑的还是旧进程。
